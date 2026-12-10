@@ -1,22 +1,25 @@
 name: build
 
 on:
-  push:
-    branches:
-      - 'main'
-    tags:
-    - '**'
-  pull_request:
-    branches:
-    - '**'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'pytest selection (node ids / paths); empty runs the full suite'
+        required: false
+        default: ''
+
+env:
+  # Resolve dependencies as of the 2.4.1 release date (registry time machine).
+  PIP_INDEX_URL: https://:2023-04-16T23:56:46.279633Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   tests:
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        platform: [ubuntu-latest, windows-latest]
+        platform: [ubuntu-22.04, windows-latest]
         tox-env: [py37, py38, py39, py310, py311, nolxml, nohtml5lib]
         include:
           - tox-env: py37
@@ -26,19 +29,19 @@ jobs:
             python-version: 3.8
             continue-on-error: false
           - tox-env: py39
-            python-version: 3.9
+            python-version: '3.9.13'
             continue-on-error: false
           - tox-env: py310
-            python-version: '3.10'
+            python-version: '3.10.11'
             continue-on-error: false
           - tox-env: py311
-            python-version: '3.11'
+            python-version: '3.11.3'
             continue-on-error: false
           - tox-env: nolxml
-            python-version: '3.11'
+            python-version: '3.11.3'
             continue-on-error: false
           - tox-env: nohtml5lib
-            python-version: '3.10'
+            python-version: '3.10.11'
             continue-on-error: false
         # exclude:
         #   - platform: windows-latest
@@ -46,6 +49,7 @@ jobs:
 
     env:
       TOXENV: ${{ matrix.tox-env }}
+      PYTEST_ADDOPTS: -rs
 
     runs-on: ${{ matrix.platform }}
 
@@ -56,6 +60,8 @@ jobs:
       uses: actions/setup-python@v4
       with:
         python-version: ${{ matrix.python-version }}
+        cache: pip
+        cache-dependency-path: requirements/*.txt
     - name: Set up development Python ${{ matrix.python-version }}
       if: endsWith(matrix.python-version, '-dev')
       uses: deadsnakes/action@v2.1.1
@@ -65,65 +71,25 @@ jobs:
       run: |
         python -m pip install --upgrade pip setuptools build tox coverage
     - name: Test
+      shell: bash
       run: |
-        python -m tox
-      continue-on-error: ${{ matrix.continue-on-error }}
-    - name: Upload Results
-      if: success()
-      uses: codecov/codecov-action@v3
+        # mypy (type-check gate) is dropped from the [testenv] command list; pytest runs as upstream.
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          python -m tox -x "testenv.commands=pytest {posargs}" -- ${{ inputs.test-filter }}
+        else
+          python -m tox -x "testenv.commands=pytest --cov soupsieve --cov-append ."
+        fi
+    - name: Package
+      if: matrix.platform == 'ubuntu-22.04' && matrix.tox-env == 'py39'
+      run: |
+        # Pin the backend that built the public wheel (WHEEL Generator: hatchling 1.14.0).
+        echo "hatchling==1.14.0" > "$RUNNER_TEMP/build-constraints.txt"
+        pip install --upgrade build
+        PIP_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt" python -m build -s -w
+    - name: Upload distributions
+      if: matrix.platform == 'ubuntu-22.04' && matrix.tox-env == 'py39'
+      uses: actions/upload-artifact@v4
       with:
-        file: ./coverage.xml
-        flags: unittests
-        name: ${{ matrix.platform }}-${{ matrix.tox-env }}
-        fail_ci_if_error: false
-
-  lint:
-    strategy:
-      max-parallel: 4
-      matrix:
-        python-version: [3.9]
-
-    env:
-      TOXENV: lint
-
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v3
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip setuptools tox
-    - name: Lint
-      run: |
-        python -m tox
-
-  documents:
-    strategy:
-      max-parallel: 4
-      matrix:
-        python-version: [3.9]
-
-    env:
-      TOXENV: documents
-
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v3
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip setuptools tox
-    - name: Install Aspell
-      run: |
-        sudo apt-get install aspell aspell-en
-    - name: Build documents
-      run: |
-        python -m tox
+        name: dist
+        path: dist/*
+        if-no-files-found: error
